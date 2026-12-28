@@ -17,6 +17,8 @@ import (
 var (
 	minBackoff     = 2 * time.Millisecond
 	defaultBackoff = 5 * time.Millisecond
+
+	indexLookupTimeout = 10 * time.Second
 )
 
 type indexManager struct {
@@ -29,9 +31,19 @@ type indexManager struct {
 	lastIndex       string
 	lastIndexUpdate time.Time
 
+	lookupLock    sync.Mutex
+	currentLookup *indexLookup
+	nextLookup    *indexLookup
+
 	outstandingLock    sync.RWMutex
 	outstandingIndices []string
 	outstandingUpdate  time.Time
+}
+
+type indexLookup struct {
+	done  chan struct{}
+	index string
+	err   error
 }
 
 func NewIndexManager(backend physical.ReplicationIndexBackend, invalidations *invalidationManager, backoff time.Duration) *indexManager {
@@ -50,10 +62,7 @@ func NewIndexManager(backend physical.ReplicationIndexBackend, invalidations *in
 
 // Latest always refreshes the index, returning the latest.
 func (i *indexManager) Latest(ctx context.Context) (string, error) {
-	i.indexLock.Lock()
-	defer i.indexLock.Unlock()
-
-	return i.getIndexLocked(ctx)
+	return waitForLookup(ctx, i.joinLookup(false))
 }
 
 func (core *Core) MaybeGetLatestStorageIndex(ctx context.Context) string {
@@ -84,14 +93,7 @@ func (i *indexManager) Get(ctx context.Context) (string, error) {
 		return index, nil
 	}
 
-	i.indexLock.Lock()
-	defer i.indexLock.Unlock()
-
-	if i.lastIndex != "" && time.Now().Before(i.lastIndexUpdate.Add(i.backoff)) {
-		return i.lastIndex, nil
-	}
-
-	return i.getIndexLocked(ctx)
+	return waitForLookup(ctx, i.joinLookup(true))
 }
 
 func (core *Core) HaveSeenStorageIndex(ctx context.Context, index string) (bool, error) {
@@ -211,7 +213,55 @@ func (core *Core) AwaitStorageIndex(ctx context.Context, index string) bool {
 	return core.indexManager.AwaitInvalidated(ctx, index) == nil
 }
 
-func (i *indexManager) getIndexLocked(ctx context.Context) (string, error) {
+// A running lookup may predate the caller's writes, so only share it if a stale index is acceptable.
+func (i *indexManager) joinLookup(shareCurrent bool) *indexLookup {
+	i.lookupLock.Lock()
+	defer i.lookupLock.Unlock()
+
+	if i.currentLookup == nil {
+		lookup := &indexLookup{done: make(chan struct{})}
+		i.currentLookup = lookup
+		go i.runLookups(lookup)
+		return lookup
+	}
+
+	if shareCurrent {
+		return i.currentLookup
+	}
+
+	if i.nextLookup == nil {
+		i.nextLookup = &indexLookup{done: make(chan struct{})}
+	}
+
+	return i.nextLookup
+}
+
+func (i *indexManager) runLookups(lookup *indexLookup) {
+	for lookup != nil {
+		lookup.index, lookup.err = i.lookupIndex()
+		close(lookup.done)
+
+		i.lookupLock.Lock()
+		lookup = i.nextLookup
+		i.nextLookup = nil
+		i.currentLookup = lookup
+		i.lookupLock.Unlock()
+	}
+}
+
+func waitForLookup(ctx context.Context, lookup *indexLookup) (string, error) {
+	select {
+	case <-lookup.done:
+		return lookup.index, lookup.err
+	case <-ctx.Done():
+		return "", ctx.Err()
+	}
+}
+
+func (i *indexManager) lookupIndex() (string, error) {
+	ctx, cancel := context.WithTimeout(context.Background(), indexLookupTimeout)
+	defer cancel()
+
 	// Assume the index is relative to the start of the check operation,
 	// not the end.
 	when := time.Now()
@@ -220,6 +270,9 @@ func (i *indexManager) getIndexLocked(ctx context.Context) (string, error) {
 	if err != nil {
 		return "", fmt.Errorf("error checking replication index: %w", err)
 	}
+
+	i.indexLock.Lock()
+	defer i.indexLock.Unlock()
 
 	if i.lastIndex != storageIndex {
 		// Reset outstanding: we may be processing this index still.
